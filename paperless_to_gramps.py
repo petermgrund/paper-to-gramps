@@ -38,7 +38,7 @@ log = logging.getLogger("paperless_to_gramps")
 
 
 # ---------------------------------------------------------------------------
-# Configuration
+# Config
 # ---------------------------------------------------------------------------
 
 def load_config(path: str) -> dict:
@@ -47,7 +47,7 @@ def load_config(path: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Paperless-ngx client
+# Paperless-ngx
 # ---------------------------------------------------------------------------
 
 class PaperlessClient:
@@ -61,7 +61,7 @@ class PaperlessClient:
         })
 
     def _get_paginated(self, url: str, params: dict = None) -> list:
-        """Follow pagination links and return all results."""
+        """Return all results"""
         results = []
         while url:
             resp = self.session.get(url, params=params)
@@ -73,7 +73,7 @@ class PaperlessClient:
         return results
 
     def resolve_tag_ids(self, tag_names: list[str]) -> dict[str, int]:
-        """Look up numeric tag IDs by exact name."""
+        """Look up numeric tag IDs"""
         tag_map = {}
         for name in tag_names:
             resp = self.session.get(
@@ -90,7 +90,7 @@ class PaperlessClient:
         return tag_map
 
     def get_tagged_documents(self, tag_ids: list[int]) -> list[dict]:
-        """Fetch all documents that have any of the given tags."""
+        """Fetch all docs with any given tags."""
         if not tag_ids:
             return []
         id_str = ",".join(str(t) for t in tag_ids)
@@ -116,14 +116,13 @@ class PaperlessClient:
         return None
 
     def write_back_fields(self, doc_id: int, doc: dict, gramps_id: str, gramps_url_field_id: int) -> None:
-        """Write gramps_id and gramps_url back to Paperless custom fields,
-        preserving all other custom fields."""
+        """Write gramps_id and gramps_url back to Paperless"""
         existing = list(doc.get("custom_fields", []))
         updates = {
             self.gramps_id_field_id: gramps_id,
             gramps_url_field_id: f"https://gda.petermgrund.com/media/{gramps_id}",
         }
-        # Update existing fields or append new ones
+        # Update existing or append new ones
         seen = set()
         for cf in existing:
             if cf["field"] in updates:
@@ -140,7 +139,7 @@ class PaperlessClient:
 
 
 # ---------------------------------------------------------------------------
-# Gramps Web client
+# Gramps Web
 # ---------------------------------------------------------------------------
 
 class GrampsClient:
@@ -150,7 +149,7 @@ class GrampsClient:
         self.session.headers.update({"Accept": "application/json"})
 
     def authenticate(self, username: str, password: str) -> None:
-        """Obtain a JWT token via the Gramps token endpoint."""
+        """Obtain token"""
         resp = self.session.post(
             f"{self.base_url}/token/",
             json={"username": username, "password": password},
@@ -160,13 +159,13 @@ class GrampsClient:
         token = data.get("access_token") or data.get("access")
         if not token:
             raise RuntimeError(
-                f"Could not extract token from response: {data}"
+                f"Could not get token: {data}"
             )
         self.session.headers.update({"Authorization": f"Bearer {token}"})
-        log.info("Authenticated with Gramps Web")
+        log.info("Authenticated with Gramps")
 
     def get_existing_gramps_ids(self) -> set[str]:
-        """Fetch all existing media gramps_ids for collision avoidance."""
+        """Fetch existing media gramps_ids"""
         all_ids = set()
         page = 1
         page_size = 200
@@ -189,7 +188,7 @@ class GrampsClient:
         return all_ids
 
     def create_media(self, media_obj: dict) -> dict:
-        """Create a new Media object in Gramps Web via the /objects endpoint."""
+        """Create a new media object"""
         resp = self.session.post(
             f"{self.base_url}/objects",
             json=[media_obj],
@@ -199,7 +198,7 @@ class GrampsClient:
         return resp.json()
 
     def get_media_by_gramps_id(self, gramps_id: str) -> dict | None:
-        """Fetch a single media object by its gramps_id."""
+        """Fetch single media object"""
         resp = self.session.get(
             f"{self.base_url}/media/",
             params={"gramps_id": gramps_id},
@@ -213,7 +212,7 @@ class GrampsClient:
         return None
 
     def create_note(self, note_obj: dict) -> dict:
-        """Create a new Note object in Gramps Web."""
+        """Create a new note object"""
         resp = self.session.post(
             f"{self.base_url}/objects",
             json=[note_obj],
@@ -223,7 +222,7 @@ class GrampsClient:
         return resp.json()
 
     def update_note(self, handle: str, note_obj: dict) -> dict:
-        """Update an existing Note in Gramps Web."""
+        """Update existing note"""
         resp = self.session.put(
             f"{self.base_url}/notes/{handle}",
             json=note_obj,
@@ -233,7 +232,7 @@ class GrampsClient:
         return resp.json()
 
     def update_media(self, handle: str, media_obj: dict) -> dict:
-        """Update an existing Media object in Gramps Web."""
+        """Update existing media object"""
         resp = self.session.put(
             f"{self.base_url}/media/{handle}",
             json=media_obj,
@@ -244,25 +243,23 @@ class GrampsClient:
 
 
 # ---------------------------------------------------------------------------
-# ID generation
+# ID gen
 # ---------------------------------------------------------------------------
 
-# Unambiguous characters: removed 0/O, 1/I/L
 CHARSET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 
-
 def generate_gramps_id(existing: set[str], length: int = 6) -> str:
-    """Generate a random ID that does not collide with existing ones."""
+    """Generate new random ID"""
     for _ in range(1000):
         candidate = "".join(secrets.choice(CHARSET) for _ in range(length))
         if candidate not in existing:
             existing.add(candidate)
             return candidate
-    raise RuntimeError("Failed to generate a unique gramps_id after 1000 attempts")
+    raise RuntimeError("Failed to generate gramps_id. Something is seriously wrong!")
 
 
 def generate_handle() -> str:
-    """Generate a 16-char alphanumeric handle for Gramps internal use."""
+    """Generate 16-char alphanumeric handle, only for Gramps internal use"""
     return "".join(secrets.choice(CHARSET) for _ in range(16))
 
 
@@ -273,9 +270,8 @@ def generate_handle() -> str:
 MINT_CSV = "minted.csv"
 MINT_FIELDS = ["gramps_id", "minted_at", "paperless_id", "title"]
 
-
 def _append_mint_record(gramps_id: str, paperless_id: int, title: str) -> None:
-    """Append a row to the minted CSV log."""
+    """Append row to CSV log"""
     file_exists = os.path.isfile(MINT_CSV)
     with open(MINT_CSV, "a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=MINT_FIELDS)
@@ -288,7 +284,6 @@ def _append_mint_record(gramps_id: str, paperless_id: int, title: str) -> None:
             "title": title,
         })
 
-
 def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, GrampsClient]:
     pc_cfg = config["paperless"]
     gr_cfg = config["gramps"]
@@ -300,26 +295,26 @@ def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, Gram
     )
     gramps = GrampsClient(base_url=gr_cfg["base_url"])
 
-    # --- Authenticate with Gramps Web ---
+    # --- Authenticate Gramps ---
     gramps.authenticate(gr_cfg["username"], gr_cfg["password"])
 
-    # --- Resolve Paperless tag IDs ---
+    # --- Resolve tag IDs ---
     tag_map = paperless.resolve_tag_ids(pc_cfg["sync_tags"])
     if not tag_map:
-        log.error("No sync tags found in Paperless -- nothing to do")
+        log.error("No sync tags found on your Paperless server ... nothing to do!")
         return
 
-    # --- Fetch tagged documents ---
+    # --- Get tagged files from paperless ---
     tag_ids = list(tag_map.values())
     documents = paperless.get_tagged_documents(tag_ids)
-    log.info("Found %d documents with sync tags", len(documents))
+    log.info("Found %d files with sync tags", len(documents))
 
     if not documents:
         return
 
     # --- Load existing Gramps IDs for collision avoidance ---
     existing_ids = gramps.get_existing_gramps_ids()
-    log.info("Loaded %d existing Gramps media IDs", len(existing_ids))
+    log.info("Found %d existing media objects in Gramps with appropriate IDs", len(existing_ids))
 
     # --- Process each document ---
     synced = 0
@@ -344,8 +339,8 @@ def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, Gram
         gramps_id = generate_gramps_id(existing_ids)
         handle = generate_handle()
 
-        # Build local file path (Paperless originals mounted at /app/media/paperless/)
-        # Paperless stores files as zero-padded 7-digit IDs
+        # local file path (/app/media/paperless/)
+        # note: paperless stores files as zero-padded 7-digit IDs!!
         file_ext = doc.get("original_file_name", "").rsplit(".", 1)[-1] or "pdf"
         gramps_path = f"paperless/{doc_id:07d}.{file_ext}"
 
