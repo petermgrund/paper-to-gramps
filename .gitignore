@@ -2,3 +2,6 @@
 minted.csv
 transcriptions.json
 config.example.yaml
+paperless-api.yaml
+gramps-api.yaml
+versions.json
