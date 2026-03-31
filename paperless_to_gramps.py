@@ -2,14 +2,12 @@
 """
 paperless_to_gramps.py
 
-Syncs Paperless-ngx documents (tagged ancestry-doc or ancestry-img)
-into Gramps Web as Media objects. Idempotent -- safe to re-run.
+Syncs Paperless-ngx documents into Gramps Web as Media objects. 
 
-Tracking is done via a Paperless custom field that stores the Gramps ID
-assigned to each synced document. Documents with that field already
-populated are skipped.
+Idempotent via a Paperless custom field that stores the Gramps ID
+assigned to each synced document. Documents with that field are skipped.
 
-Usage:
+Use:
     python paperless_to_gramps.py                # run
     python paperless_to_gramps.py --dry-run      # preview 
     python paperless_to_gramps.py --config path  # custom config
@@ -38,7 +36,7 @@ log = logging.getLogger("paperless_to_gramps")
 
 
 # ---------------------------------------------------------------------------
-# Config
+# Load vars from config
 # ---------------------------------------------------------------------------
 
 def load_config(path: str) -> dict:
@@ -86,7 +84,7 @@ class PaperlessClient:
                 log.warning("Tag '%s' not found in Paperless -- skipping", name)
                 continue
             tag_map[name] = results[0]["id"]
-            log.info("Resolved tag '%s' -> ID %d", name, tag_map[name])
+            log.info("Resolved tag '%s' <-> ID %d", name, tag_map[name])
         return tag_map
 
     def get_tagged_documents(self, tag_ids: list[int]) -> list[dict]:
@@ -114,6 +112,12 @@ class PaperlessClient:
                 if val and str(val).strip():
                     return str(val).strip()
         return None
+
+    def get_document_metadata(self, doc_id: int) -> dict:
+        """Fetch document metadata (checksums, file info)."""
+        resp = self.session.get(f"{self.base_url}/api/documents/{doc_id}/metadata/")
+        resp.raise_for_status()
+        return resp.json()
 
     def write_back_fields(self, doc_id: int, doc: dict, gramps_id: str, gramps_url_field_id: int) -> None:
         """Write gramps_id and gramps_url back to Paperless"""
@@ -241,6 +245,32 @@ class GrampsClient:
         resp.raise_for_status()
         return resp.json()
 
+    def get_media_backlinks(self, handle: str) -> dict:
+        """Get all objects referencing a media object, keyed by type."""
+        resp = self.session.get(
+            f"{self.base_url}/media/{handle}",
+            params={"backlinks": "true"},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return data.get("backlinks", {})
+
+    def get_object(self, obj_type: str, handle: str) -> dict:
+        """Fetch a Gramps object by type and handle."""
+        resp = self.session.get(f"{self.base_url}/{obj_type}/{handle}")
+        resp.raise_for_status()
+        return resp.json()
+
+    def update_object(self, obj_type: str, handle: str, obj: dict) -> dict:
+        """Update a Gramps object by type and handle."""
+        resp = self.session.put(
+            f"{self.base_url}/{obj_type}/{handle}",
+            json=obj,
+            headers={"Content-Type": "application/json"},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
 
 # ---------------------------------------------------------------------------
 # ID gen
@@ -284,7 +314,7 @@ def _append_mint_record(gramps_id: str, paperless_id: int, title: str) -> None:
             "title": title,
         })
 
-def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, GrampsClient]:
+def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, GrampsClient, dict, list]:
     pc_cfg = config["paperless"]
     gr_cfg = config["gramps"]
 
@@ -293,6 +323,7 @@ def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, Gram
         api_token=pc_cfg["api_token"],
         gramps_id_field_id=pc_cfg["gramps_id_field_id"],
     )
+    log.info("Authenticated with Paperless")
     gramps = GrampsClient(base_url=gr_cfg["base_url"])
 
     # --- Authenticate Gramps ---
@@ -302,7 +333,7 @@ def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, Gram
     tag_map = paperless.resolve_tag_ids(pc_cfg["sync_tags"])
     if not tag_map:
         log.error("No sync tags found on your Paperless server ... nothing to do!")
-        return
+        return paperless, gramps, {}, []
 
     # --- Get tagged files from paperless ---
     tag_ids = list(tag_map.values())
@@ -310,13 +341,18 @@ def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, Gram
     log.info("Found %d files with sync tags", len(documents))
 
     if not documents:
-        return
+        return paperless, gramps, tag_map, []
 
     # --- Load existing Gramps IDs for collision avoidance ---
     existing_ids = gramps.get_existing_gramps_ids()
     log.info("Found %d existing media objects in Gramps with appropriate IDs", len(existing_ids))
 
+    # --- Load transcription state for status display ---
+    tx_tag_id = config.get("transcription", {}).get("tag_id")
+    tx_tracking = _load_transcription_tracking() if tx_tag_id else {}
+
     # --- Process each document ---
+    log.info("--- Media sync start ---")
     synced = 0
     skipped = 0
     errors = 0
@@ -324,13 +360,17 @@ def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, Gram
     for doc in documents:
         doc_id = doc["id"]
         title = doc.get("title", f"Untitled (Paperless #{doc_id})")
+        has_tx_tag = tx_tag_id and tx_tag_id in doc.get("tags", [])
 
         # Check if already synced
         existing_gid = paperless.get_gramps_id(doc)
         if existing_gid:
+            tx_status = ""
+            if has_tx_tag:
+                tx_status = " +transcript" if str(doc_id) in tx_tracking else " +transcript(pending)"
             log.info(
-                "SKIP  Paperless #%d '%s' (%s)",
-                doc_id, title, existing_gid,
+                "SKIP  Paperless #%d '%s' (%s%s)",
+                doc_id, title, existing_gid, tx_status,
             )
             skipped += 1
             continue
@@ -339,7 +379,6 @@ def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, Gram
         gramps_id = generate_gramps_id(existing_ids)
         handle = generate_handle()
 
-        # local file path (/app/media/paperless/)
         # note: paperless stores files as zero-padded 7-digit IDs!!
         file_ext = doc.get("original_file_name", "").rsplit(".", 1)[-1] or "pdf"
         gramps_path = f"paperless/{doc_id:07d}.{file_ext}"
@@ -348,7 +387,7 @@ def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, Gram
         paperless_public_url = pc_cfg.get("public_url", pc_cfg["base_url"]).rstrip("/")
         details_url = f"{paperless_public_url}/documents/{doc_id}/details"
 
-        # Build Gramps Media object matching the structure that works in gdam
+        # Build Gramps Media object
         media_obj = {
             "_class": "Media",
             "handle": handle,
@@ -379,9 +418,10 @@ def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, Gram
         }
 
         if dry_run:
+            tx_note = " +transcript" if has_tx_tag else ""
             log.info(
-                "DRY   Would create Media '%s' (Paperless #%d -> Gramps %s)",
-                title, doc_id, gramps_id,
+                "DRY   Would create Media '%s' (Paperless #%d <-> Gramps %s%s)",
+                title, doc_id, gramps_id, tx_note,
             )
             synced += 1
             continue
@@ -413,20 +453,230 @@ def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, Gram
             # so it may create a duplicate. Log loudly.
 
         _append_mint_record(gramps_id, doc_id, title)
+        tx_note = " +transcript" if has_tx_tag else ""
         log.info(
-            "OK    Paperless #%d '%s' -> Gramps %s",
-            doc_id, title, gramps_id,
+            "OK    Paperless #%d '%s' <-> Gramps %s%s",
+            doc_id, title, gramps_id, tx_note,
         )
         synced += 1
 
     # --- Summary ---
-    log.info("---")
     log.info(
-        "Done. Synced: %d | Skipped: %d | Errors: %d",
+        "--- Media sync done. Synced: %d | Skipped: %d | Errors: %d ---",
         synced, skipped, errors,
     )
 
-    return paperless, gramps
+    return paperless, gramps, tag_map, documents
+
+
+# ---------------------------------------------------------------------------
+# Version sync
+# ---------------------------------------------------------------------------
+
+VERSION_TRACKING_FILE = "versions.json"
+
+# Gramps object types that can have media_list with rect annotations
+BACKLINK_OBJ_TYPES = {
+    "person": "people",
+    "family": "families",
+    "event": "events",
+    "citation": "citations",
+    "source": "sources",
+    "place": "places",
+}
+
+
+def _load_version_tracking() -> dict:
+    """Load the version tracking file. Returns {paperless_id_str: {...}}."""
+    if os.path.isfile(VERSION_TRACKING_FILE):
+        with open(VERSION_TRACKING_FILE) as f:
+            return json.load(f)
+    return {}
+
+
+def _save_version_tracking(data: dict) -> None:
+    """Save the version tracking file."""
+    with open(VERSION_TRACKING_FILE, "w") as f:
+        json.dump(data, f, indent=2)
+
+
+def _clear_face_rects(
+    gramps: 'GrampsClient',
+    media_handle: str,
+    dry_run: bool = False,
+) -> int:
+    """Clear rect annotations on all objects referencing a media handle.
+
+    Returns the number of rects cleared.
+    """
+    backlinks = gramps.get_media_backlinks(media_handle)
+    cleared = 0
+
+    for bl_type, api_path in BACKLINK_OBJ_TYPES.items():
+        handles = backlinks.get(bl_type, [])
+        for obj_handle in handles:
+            obj = gramps.get_object(api_path, obj_handle)
+            media_list = obj.get("media_list", [])
+            modified = False
+            for mref in media_list:
+                if mref.get("ref") == media_handle and mref.get("rect"):
+                    if dry_run:
+                        cleared += 1
+                    else:
+                        mref["rect"] = None
+                        modified = True
+                        cleared += 1
+            if modified:
+                gramps.update_object(api_path, obj_handle, obj)
+
+    return cleared
+
+
+def sync_versions(
+    config: dict,
+    paperless: 'PaperlessClient',
+    gramps: 'GrampsClient',
+    tag_map: dict[str, int],
+    documents: list[dict],
+    dry_run: bool = False,
+) -> None:
+    """Check for new document versions and update Gramps media accordingly.
+
+    For each already-synced document:
+    - Fetch checksum from Paperless metadata endpoint
+    - Compare against stored checksum in versions.json
+    - If changed: update Gramps media path/mime if needed
+    - If img-tagged: clear face rects (new version may have different dimensions)
+    """
+    log.info("--- Version sync start ---")
+
+    tracking = _load_version_tracking()
+    img_tag_id = tag_map.get("img")
+
+    updated = 0
+    skipped = 0
+    errors = 0
+    baselined = 0
+
+    for doc in documents:
+        doc_id = doc["id"]
+        doc_id_str = str(doc_id)
+        title = doc.get("title", f"Untitled (Paperless #{doc_id})")
+
+        # Only process already-synced documents
+        gramps_id = paperless.get_gramps_id(doc)
+        if not gramps_id:
+            continue
+
+        # Fetch current checksum from Paperless
+        try:
+            metadata = paperless.get_document_metadata(doc_id)
+        except requests.HTTPError as e:
+            log.error(
+                "FAIL  Version check for Paperless #%d '%s': %s",
+                doc_id, title, e,
+            )
+            errors += 1
+            continue
+
+        current_checksum = metadata.get("original_checksum", "")
+
+        tracked = tracking.get(doc_id_str)
+        if not tracked:
+            # First time seeing this doc in version tracking -- baseline it
+            if dry_run:
+                log.debug(
+                    "BASE  Would baseline Paperless #%d '%s' (%s)",
+                    doc_id, title, gramps_id,
+                )
+            else:
+                tracking[doc_id_str] = {
+                    "checksum": current_checksum,
+                    "gramps_id": gramps_id,
+                }
+            baselined += 1
+            continue
+
+        stored_checksum = tracked.get("checksum", "")
+        if current_checksum == stored_checksum:
+            skipped += 1
+            continue
+
+        # --- Version has changed! ---
+        log.info(
+            "VCHG  Paperless #%d '%s' (%s) -- version changed",
+            doc_id, title, gramps_id,
+        )
+
+        file_ext = doc.get("original_file_name", "").rsplit(".", 1)[-1] or "pdf"
+        new_path = f"paperless/{doc_id:07d}.{file_ext}"
+        new_mime = doc.get("mime_type", "application/octet-stream")
+
+        # Update Gramps media object path/mime
+        media = gramps.get_media_by_gramps_id(gramps_id)
+        if not media:
+            log.error(
+                "FAIL  Could not find Gramps media %s for Paperless #%d",
+                gramps_id, doc_id,
+            )
+            errors += 1
+            continue
+
+        needs_media_update = (
+            media.get("path") != new_path or media.get("mime") != new_mime
+        )
+
+        if dry_run:
+            if needs_media_update:
+                log.info(
+                    "DRY   Would update Media %s path/mime for Paperless #%d '%s'",
+                    gramps_id, doc_id, title,
+                )
+        else:
+            if needs_media_update:
+                media["path"] = new_path
+                media["mime"] = new_mime
+                media["change"] = int(datetime.utcnow().timestamp())
+                gramps.update_media(media["handle"], media)
+                log.info(
+                    "UPD   Media %s path/mime updated for Paperless #%d '%s'",
+                    gramps_id, doc_id, title,
+                )
+
+        # Clear face rects on img-tagged documents with version changes
+        has_img_tag = img_tag_id and img_tag_id in doc.get("tags", [])
+        if has_img_tag:
+            if dry_run:
+                rects = _clear_face_rects(gramps, media["handle"], dry_run=True)
+                if rects:
+                    log.info(
+                        "DRY   Would clear %d face rect(s) on Media %s",
+                        rects, gramps_id,
+                    )
+            else:
+                rects = _clear_face_rects(gramps, media["handle"])
+                if rects:
+                    log.info(
+                        "CLR   Cleared %d face rect(s) on Media %s",
+                        rects, gramps_id,
+                    )
+
+        # Update tracking
+        if not dry_run:
+            tracking[doc_id_str] = {
+                "checksum": current_checksum,
+                "gramps_id": gramps_id,
+            }
+
+        updated += 1
+
+    if not dry_run:
+        _save_version_tracking(tracking)
+
+    log.info(
+        "--- Version sync done. Updated: %d | Skipped: %d | Baselined: %d | Errors: %d ---",
+        updated, skipped, baselined, errors,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -460,6 +710,7 @@ def sync_transcriptions(
     paperless: PaperlessClient,
     gramps: GrampsClient,
     dry_run: bool = False,
+    force: bool = False,
 ) -> None:
     """Sync Paperless document content as Gramps Transcription notes.
 
@@ -473,12 +724,14 @@ def sync_transcriptions(
 
     tag_id = tx_cfg.get("tag_id")
     if not tag_id:
-        log.info("No transcription tag_id configured -- skipping transcription sync")
+        log.info("No transcription tag_id configured -- skipping")
         return
 
     # Fetch documents with the transcription tag
     documents = paperless.get_documents_by_tag_id(tag_id)
-    log.info("Transcription sync: found %d documents with tag %d", len(documents), tag_id)
+    log.info("--- Transcription sync start: found %d documents with tag %d ---", len(documents), tag_id)
+    if force:
+        log.info("FORCE mode -- all transcription notes will be re-written")
 
     if not documents:
         return
@@ -503,17 +756,17 @@ def sync_transcriptions(
         gramps_id = paperless.get_gramps_id(doc)
         if not gramps_id:
             log.info(
-                "SKIP  Paperless #%d '%s' -- not yet synced to Gramps (no gramps_id)",
+                "SKIP  Paperless #%d '%s' -- not yet synced",
                 doc_id, title,
             )
             skipped += 1
             continue
 
-        # Get the document content (OCR/text)
+        # Get transcript
         content = doc.get("content", "")
         if not content or not content.strip():
             log.info(
-                "SKIP  Paperless #%d '%s' -- no text content available",
+                "SKIP  Paperless #%d '%s' -- no text content",
                 doc_id, title,
             )
             skipped += 1
@@ -522,11 +775,11 @@ def sync_transcriptions(
         content = content.strip()
         c_hash = _content_hash(content)
 
-        # Check tracking: is this new or updated?
+        # Check tracking is this new or updated?
         tracked = tracking.get(doc_id_str)
-        if tracked and tracked.get("content_hash") == c_hash:
-            log.debug(
-                "SKIP  Paperless #%d '%s' -- transcription unchanged",
+        if not force and tracked and tracked.get("content_hash") == c_hash:
+            log.info(
+                "SKIP  Paperless #%d '%s'",
                 doc_id, title,
             )
             skipped += 1
@@ -617,7 +870,7 @@ def sync_transcriptions(
                     "gramps_media_id": gramps_id,
                 }
                 log.info(
-                    "OK    Paperless #%d '%s' -> Note %s linked to Media %s",
+                    "OK    Paperless #%d '%s' <-> Note %s linked to Media %s",
                     doc_id, title, note_gramps_id, gramps_id,
                 )
                 created += 1
@@ -636,9 +889,8 @@ def sync_transcriptions(
     if not dry_run:
         _save_transcription_tracking(tracking)
 
-    log.info("---")
     log.info(
-        "Transcriptions: Created: %d | Updated: %d | Skipped: %d | Errors: %d",
+        "--- Transcription sync done. Created: %d | Updated: %d | Skipped: %d | Errors: %d ---",
         created, updated, skipped, errors,
     )
 
@@ -666,6 +918,11 @@ def main():
         action="store_true",
         help="Enable debug logging",
     )
+    parser.add_argument(
+        "--force-transcriptions",
+        action="store_true",
+        help="Re-write all transcription notes to Gramps, ignoring stored hashes",
+    )
     args = parser.parse_args()
 
     if args.verbose:
@@ -678,8 +935,9 @@ def main():
         log.error("Copy config.example.yaml to config.yaml and fill in your values.")
         sys.exit(1)
 
-    paperless, gramps = run_sync(config, dry_run=args.dry_run)
-    sync_transcriptions(config, paperless, gramps, dry_run=args.dry_run)
+    paperless, gramps, tag_map, documents = run_sync(config, dry_run=args.dry_run)
+    sync_versions(config, paperless, gramps, tag_map, documents, dry_run=args.dry_run)
+    sync_transcriptions(config, paperless, gramps, dry_run=args.dry_run, force=args.force_transcriptions)
 
 
 if __name__ == "__main__":
