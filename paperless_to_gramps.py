@@ -119,6 +119,12 @@ class PaperlessClient:
         resp.raise_for_status()
         return resp.json()
 
+    def get_document(self, doc_id: int) -> dict:
+        """Fetch a single document with full content + custom_fields + tags."""
+        resp = self.session.get(f"{self.base_url}/api/documents/{doc_id}/")
+        resp.raise_for_status()
+        return resp.json()
+
     def write_back_fields(self, doc_id: int, doc: dict, gramps_id: str, gramps_url_field_id: int) -> None:
         """Write gramps_id and gramps_url back to Paperless"""
         existing = list(doc.get("custom_fields", []))
@@ -314,10 +320,14 @@ def _append_mint_record(gramps_id: str, paperless_id: int, title: str) -> None:
             "title": title,
         })
 
-def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, GrampsClient, dict, list]:
+def _make_clients(config: dict) -> tuple[PaperlessClient, GrampsClient]:
+    """Construct + authenticate Paperless and Gramps clients.
+
+    Use this when you need clients without the full bulk media sync
+    (e.g. for single-doc transcription updates).
+    """
     pc_cfg = config["paperless"]
     gr_cfg = config["gramps"]
-
     paperless = PaperlessClient(
         base_url=pc_cfg["base_url"],
         api_token=pc_cfg["api_token"],
@@ -325,9 +335,13 @@ def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, Gram
     )
     log.info("Authenticated with Paperless")
     gramps = GrampsClient(base_url=gr_cfg["base_url"])
-
-    # --- Authenticate Gramps ---
     gramps.authenticate(gr_cfg["username"], gr_cfg["password"])
+    return paperless, gramps
+
+
+def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, GrampsClient, dict, list]:
+    paperless, gramps = _make_clients(config)
+    pc_cfg = config["paperless"]
 
     # --- Resolve tag IDs ---
     tag_map = paperless.resolve_tag_ids(pc_cfg["sync_tags"])
@@ -379,9 +393,15 @@ def run_sync(config: dict, dry_run: bool = False) -> tuple[PaperlessClient, Gram
         gramps_id = generate_gramps_id(existing_ids)
         handle = generate_handle()
 
-        # note: paperless stores files as zero-padded 7-digit IDs!!
-        file_ext = doc.get("original_file_name", "").rsplit(".", 1)[-1] or "pdf"
-        gramps_path = f"paperless/{doc_id:07d}.{file_ext}"
+        # Paperless's on-disk filename may differ from the upload name
+        # (e.g. .jpeg uploads land as .jpg). Ask Paperless for the truth.
+        try:
+            metadata = paperless.get_document_metadata(doc_id)
+        except requests.HTTPError as e:
+            log.error("FAIL  Paperless #%d '%s': metadata fetch failed: %s", doc_id, title, e)
+            errors += 1
+            continue
+        gramps_path = f"paperless/{metadata['media_filename']}"
 
         # Public URL for the Paperless document details page
         paperless_public_url = pc_cfg.get("public_url", pc_cfg["base_url"]).rstrip("/")
@@ -608,8 +628,7 @@ def sync_versions(
             doc_id, title, gramps_id,
         )
 
-        file_ext = doc.get("original_file_name", "").rsplit(".", 1)[-1] or "pdf"
-        new_path = f"paperless/{doc_id:07d}.{file_ext}"
+        new_path = f"paperless/{metadata['media_filename']}"
         new_mime = doc.get("mime_type", "application/octet-stream")
 
         # Update Gramps media object path/mime
@@ -684,6 +703,7 @@ def sync_versions(
 # ---------------------------------------------------------------------------
 
 TRANSCRIPTION_TRACKING_FILE = "transcriptions.json"
+TRANSLATION_DELIMITER = "======== ENGLISH TRANSLATION ========"
 
 
 def _load_transcription_tracking() -> dict:
@@ -705,12 +725,45 @@ def _content_hash(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
+def _split_transcription(content: str) -> tuple[str, str | None]:
+    """Split content at the translation delimiter.
+
+    Returns (transcription_text, translation_text_or_None).
+    """
+    if TRANSLATION_DELIMITER in content:
+        parts = content.split(TRANSLATION_DELIMITER, 1)
+        transcription = parts[0].strip()
+        translation = parts[1].strip()
+        return transcription, translation or None
+    return content, None
+
+
+def _build_note_obj(handle: str, gramps_id: str, text: str, note_type: str) -> dict:
+    """Build a Gramps Note object."""
+    return {
+        "_class": "Note",
+        "handle": handle,
+        "gramps_id": gramps_id,
+        "text": {
+            "_class": "StyledText",
+            "string": text,
+            "tags": [],
+        },
+        "type": note_type,
+        "format": 0,
+        "change": int(datetime.utcnow().timestamp()),
+        "tag_list": [],
+        "private": False,
+    }
+
+
 def sync_transcriptions(
     config: dict,
     paperless: PaperlessClient,
     gramps: GrampsClient,
     dry_run: bool = False,
     force: bool = False,
+    only_doc_id: int | None = None,
 ) -> None:
     """Sync Paperless document content as Gramps Transcription notes.
 
@@ -719,6 +772,10 @@ def sync_transcriptions(
     - If new: create a Note and link it to the media object.
     - If content changed: update the existing Note.
     - If the tag is removed from a document, the existing note is NOT deleted.
+
+    If ``only_doc_id`` is supplied, only that single Paperless document is
+    processed (regardless of the transcription tag). Useful for re-syncing
+    a single document whose content you just edited, without touching others.
     """
     tx_cfg = config.get("transcription", {})
 
@@ -727,9 +784,29 @@ def sync_transcriptions(
         log.info("No transcription tag_id configured -- skipping")
         return
 
-    # Fetch documents with the transcription tag
-    documents = paperless.get_documents_by_tag_id(tag_id)
-    log.info("--- Transcription sync start: found %d documents with tag %d ---", len(documents), tag_id)
+    if only_doc_id is not None:
+        # Single-doc mode: fetch just that one doc directly.
+        try:
+            doc = paperless.get_document(only_doc_id)
+        except Exception as e:
+            log.error("Could not fetch Paperless document #%d: %s", only_doc_id, e)
+            return
+        doc_tag_ids = doc.get("tags", []) or []
+        if tag_id not in doc_tag_ids:
+            log.warning(
+                "Document #%d does not have the transcription tag (%d). "
+                "Processing anyway because --transcribe-doc is explicit.",
+                only_doc_id, tag_id,
+            )
+        documents = [doc]
+        log.info("--- Single-doc transcription sync: Paperless #%d '%s' ---",
+                 only_doc_id, doc.get("title", ""))
+    else:
+        # Bulk mode: every doc with the transcription tag.
+        documents = paperless.get_documents_by_tag_id(tag_id)
+        log.info("--- Transcription sync start: found %d documents with tag %d ---",
+                 len(documents), tag_id)
+
     if force:
         log.info("FORCE mode -- all transcription notes will be re-written")
 
@@ -786,12 +863,20 @@ def sync_transcriptions(
             continue
 
         is_update = tracked is not None
+        tx_text, tl_text = _split_transcription(content)
+        has_translation = tl_text is not None
+        had_translation = tracked.get("translation_handle") is not None if tracked else False
 
         if dry_run:
             action = "update" if is_update else "create"
+            tx_label = "transcription"
+            if has_translation:
+                tx_label = "transcription + translation"
+            elif had_translation:
+                tx_label = "transcription (translation removed)"
             log.info(
-                "DRY   Would %s transcription note for Paperless #%d '%s' (Gramps %s)",
-                action, doc_id, title, gramps_id,
+                "DRY   Would %s %s note(s) for Paperless #%d '%s' (Gramps %s)",
+                action, tx_label, doc_id, title, gramps_id,
             )
             if is_update:
                 updated += 1
@@ -800,78 +885,107 @@ def sync_transcriptions(
             continue
 
         try:
-            if is_update:
-                # Update existing note
-                note_handle = tracked["note_handle"]
-                note_obj = {
-                    "_class": "Note",
-                    "handle": note_handle,
-                    "gramps_id": tracked["gramps_note_id"],
-                    "text": {
-                        "_class": "StyledText",
-                        "string": content,
-                        "tags": [],
-                    },
-                    "type": "Transcription",
-                    "format": 0,
-                    "change": int(datetime.utcnow().timestamp()),
-                    "tag_list": [],
-                    "private": False,
-                }
-                gramps.update_note(note_handle, note_obj)
-                tracking[doc_id_str]["content_hash"] = c_hash
-                log.info(
-                    "UPD   Paperless #%d '%s' -- transcription note updated",
-                    doc_id, title,
+            # -- Fetch the media object once (needed for linking new notes) --
+            media = gramps.get_media_by_gramps_id(gramps_id)
+            if not media:
+                log.warning(
+                    "WARN  Could not find Gramps media %s for Paperless #%d",
+                    gramps_id, doc_id,
                 )
+
+            if is_update:
+                # Update existing transcription note
+                note_handle = tracked["note_handle"]
+                gramps.update_note(
+                    note_handle,
+                    _build_note_obj(note_handle, tracked["gramps_note_id"],
+                                    tx_text, "Transcription"),
+                )
+                tracking[doc_id_str]["content_hash"] = c_hash
+
+                if has_translation and had_translation:
+                    # Update existing translation note
+                    tl_handle = tracked["translation_handle"]
+                    gramps.update_note(
+                        tl_handle,
+                        _build_note_obj(tl_handle, tracked["translation_note_id"],
+                                        tl_text, "Translation"),
+                    )
+                    log.info(
+                        "UPD   Paperless #%d '%s' -- transcription + translation updated",
+                        doc_id, title,
+                    )
+                elif has_translation and not had_translation:
+                    # Create new translation note
+                    tl_handle = generate_handle()
+                    tl_gramps_id = "N_" + generate_gramps_id(existing_ids)
+                    gramps.create_note(
+                        _build_note_obj(tl_handle, tl_gramps_id,
+                                        tl_text, "Translation"),
+                    )
+                    if media:
+                        note_list = media.get("note_list", [])
+                        if tl_handle not in note_list:
+                            note_list.append(tl_handle)
+                            media["note_list"] = note_list
+                            gramps.update_media(media["handle"], media)
+                    tracking[doc_id_str]["translation_handle"] = tl_handle
+                    tracking[doc_id_str]["translation_note_id"] = tl_gramps_id
+                    log.info(
+                        "UPD   Paperless #%d '%s' -- transcription updated, translation created (%s)",
+                        doc_id, title, tl_gramps_id,
+                    )
+                else:
+                    log.info(
+                        "UPD   Paperless #%d '%s' -- transcription updated",
+                        doc_id, title,
+                    )
                 updated += 1
 
             else:
-                # Create new note
+                # Create new transcription note
                 note_handle = generate_handle()
                 note_gramps_id = "N_" + generate_gramps_id(existing_ids)
+                gramps.create_note(
+                    _build_note_obj(note_handle, note_gramps_id,
+                                    tx_text, "Transcription"),
+                )
 
-                note_obj = {
-                    "_class": "Note",
-                    "handle": note_handle,
-                    "gramps_id": note_gramps_id,
-                    "text": {
-                        "_class": "StyledText",
-                        "string": content,
-                        "tags": [],
-                    },
-                    "type": "Transcription",
-                    "format": 0,
-                    "change": int(datetime.utcnow().timestamp()),
-                    "tag_list": [],
-                    "private": False,
-                }
-                gramps.create_note(note_obj)
+                # Track handles to link to media in one update
+                new_handles = [note_handle]
 
-                # Link note to the media object
-                media = gramps.get_media_by_gramps_id(gramps_id)
-                if media:
-                    note_list = media.get("note_list", [])
-                    if note_handle not in note_list:
-                        note_list.append(note_handle)
-                        media["note_list"] = note_list
-                        gramps.update_media(media["handle"], media)
-                else:
-                    log.warning(
-                        "WARN  Could not find Gramps media %s to link note for Paperless #%d",
-                        gramps_id, doc_id,
-                    )
-
-                # Save to tracking
                 tracking[doc_id_str] = {
                     "note_handle": note_handle,
                     "gramps_note_id": note_gramps_id,
                     "content_hash": c_hash,
                     "gramps_media_id": gramps_id,
                 }
+
+                # Create translation note if delimiter present
+                if has_translation:
+                    tl_handle = generate_handle()
+                    tl_gramps_id = "N_" + generate_gramps_id(existing_ids)
+                    gramps.create_note(
+                        _build_note_obj(tl_handle, tl_gramps_id,
+                                        tl_text, "Translation"),
+                    )
+                    new_handles.append(tl_handle)
+                    tracking[doc_id_str]["translation_handle"] = tl_handle
+                    tracking[doc_id_str]["translation_note_id"] = tl_gramps_id
+
+                # Link all new notes to the media object
+                if media:
+                    note_list = media.get("note_list", [])
+                    for h in new_handles:
+                        if h not in note_list:
+                            note_list.append(h)
+                    media["note_list"] = note_list
+                    gramps.update_media(media["handle"], media)
+
+                label = "Transcription + Translation" if has_translation else "Transcription"
                 log.info(
-                    "OK    Paperless #%d '%s' <-> Note %s linked to Media %s",
-                    doc_id, title, note_gramps_id, gramps_id,
+                    "OK    Paperless #%d '%s' -> %s linked to Media %s",
+                    doc_id, title, label, gramps_id,
                 )
                 created += 1
 
@@ -923,6 +1037,16 @@ def main():
         action="store_true",
         help="Re-write all transcription notes to Gramps, ignoring stored hashes",
     )
+    parser.add_argument(
+        "--transcribe-doc",
+        type=int,
+        metavar="ID",
+        help=(
+            "Sync transcription for a single Paperless document ID only. "
+            "Skips media sync and version sync. Useful for re-syncing a doc "
+            "whose content you just edited."
+        ),
+    )
     args = parser.parse_args()
 
     if args.verbose:
@@ -934,6 +1058,17 @@ def main():
         log.error("Config file not found: %s", args.config)
         log.error("Copy config.example.yaml to config.yaml and fill in your values.")
         sys.exit(1)
+
+    if args.transcribe_doc is not None:
+        # Single-doc transcription mode -- skip the bulk media/version sync.
+        paperless, gramps = _make_clients(config)
+        sync_transcriptions(
+            config, paperless, gramps,
+            dry_run=args.dry_run,
+            force=args.force_transcriptions,
+            only_doc_id=args.transcribe_doc,
+        )
+        return
 
     paperless, gramps, tag_map, documents = run_sync(config, dry_run=args.dry_run)
     sync_versions(config, paperless, gramps, tag_map, documents, dry_run=args.dry_run)
