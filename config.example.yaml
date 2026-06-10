@@ -1,0 +1,43 @@
+# paper-to-gramps configuration
+
+paperless:
+  # Paperless-ngx URL for direct connection
+  base_url: "http://100.89.34.77:8010"
+
+  # API token
+  api_token: "REPLACE_ME"
+
+  # Tags used for syncing
+  sync_tags:
+    - "doc"
+    - "img"
+
+  # Public-facing URL
+  public_url: "https://docs.petermgrund.com"
+
+  # Numeric ID of the custom field in Paperless used to store the ->
+  # Gramps ID after sync to avoid duplication.
+  gramps_id_field_id: 12
+
+  # Numeric ID of the custom field in Paperless used to store the ->
+  # full URL to Gramps asset.
+  gramps_url_field_id: 14
+
+  # Custom field IDs for date sync. Both should be select fields in Paperless.
+  # Presence of a value on the qualifier field is the per-doc opt-in for
+  # date sync. The date always goes on the Gramps Media.date field; the
+  # meaning field is read for log context only. Set either to null to disable.
+  date_qualifier_field_id: 20
+  date_meaning_field_id: 21
+
+gramps:
+  # API URL
+  base_url: "http://100.89.34.77:81/api"
+
+  # Credentials
+  username: "peter"
+  password: "REPLACE_ME"
+
+transcription:
+  # Paperless tag ID that marks documents as having a transcription to sync.
+  tag_id: 43
